@@ -198,8 +198,9 @@ const STATEMENT_SCHEMA = {
                 description: { type: "string" },
                 amount: { type: "number" },
                 direction: { type: "string", enum: ["debit", "credit"] },
+                fundedFromBank: { type: "boolean" },
               },
-              required: ["date", "description", "amount", "direction"],
+              required: ["date", "description", "amount", "direction", "fundedFromBank"],
               additionalProperties: false,
             },
           },
@@ -237,7 +238,8 @@ app.post("/api/parse-statements", requireAuth, async (req, res) => {
   content.push({
     type: "text",
     text:
-      "For each file above, extract every transaction line into the schema. Use the statement's own conventions to decide debit vs credit — debit means money leaving the account (a purchase, a bill, a payment sent), credit means money arriving (a deposit, a refund, a payment received). Guess which kind of account each file is a statement for — a checking/bank account, a credit card, or Venmo — and if the statement shows an account or card name or nickname, put your best guess of it in accountNameGuess.",
+      "For each file above, extract every transaction line into the schema. Use the statement's own conventions to decide debit vs credit — debit means money leaving the account (a purchase, a bill, a payment sent), credit means money arriving (a deposit, a refund, a payment received). Guess which kind of account each file is a statement for — a checking/bank account, a credit card, or Venmo — and if the statement shows an account or card name or nickname, put your best guess of it in accountNameGuess. " +
+      "Set fundedFromBank to true only for a Venmo payment sent that was paid from a bank account rather than the Venmo balance (the statement's funding source names a bank account); set it to false for every other transaction, including all non-Venmo statements.",
   });
 
   try {

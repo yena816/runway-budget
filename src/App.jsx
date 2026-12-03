@@ -237,6 +237,10 @@ function buildProjection(data, horizonDays = 210, pastDays = 400) {
     const startFrom = r.startDate ? fromKey(r.startDate) : null;
     const endBefore = r.endDate ? fromKey(r.endDate) : null;
     const repeat = r.repeat || "monthly";
+    // A bill charged to a credit card is shown on its day but doesn't touch
+    // the bank balance — the later card payment does, same as a card purchase.
+    const card = billCard(data, r);
+    const label = card ? `${r.name} (${card.name})` : r.name;
     const emit = (d) => {
       if (d < rangeStart || d > end) return;
       if ((startFrom && d < startFrom) || (endBefore && d >= endBefore)) return;
@@ -244,8 +248,8 @@ function buildProjection(data, horizonDays = 210, pastDays = 400) {
       const ov = findOverride(data.recurringOverrides, r.id, key);
       const amt = ov ? ov.amount : r.amount;
       const extra = { sourceType: "recurring", sourceId: r.id, overridden: !!ov };
-      if (d > start) add(key, -amt, r.name, extra);
-      else if (d < start) addPast(key, -amt, r.name, extra);
+      if (d > start) (card ? addInfo : add)(key, -amt, label, extra);
+      else if (d < start) (card ? addPastInfo : addPast)(key, -amt, label, extra);
     };
     if (repeat === "monthly") {
       let y = rangeStart.getFullYear(), m = rangeStart.getMonth();
@@ -367,6 +371,21 @@ function buildProjection(data, horizonDays = 210, pastDays = 400) {
   for (const [key, items] of Object.entries(pastDeltas)) pastByDay[key] = { items };
 
   return { byDay, pastByDay, start: toKey(start), end: toKey(end) };
+}
+
+// The credit card a recurring bill is charged to, or null for the bank account
+// (also null if that card has since been removed).
+function billCard(data, bill) {
+  if (!bill.paidFrom?.startsWith("card:")) return null;
+  return data.creditCards.find((c) => c.id === bill.paidFrom.slice(5)) || null;
+}
+
+// Occurrences of recurring bills charged to a card, shaped like card purchases.
+function cardBillCharges(data, cardId, from, to) {
+  const bills = data.recurring.filter((b) => b.paidFrom === `card:${cardId}`);
+  return recurringOccurrencesBetween(bills, from, to).map(({ bill, date }) => ({
+    date, amount: findOverride(data.recurringOverrides, bill.id, date)?.amount ?? bill.amount,
+  }));
 }
 
 // Projects a single credit card's balance owed forward: card purchases increase
@@ -1305,6 +1324,7 @@ const IMPORT_TYPE_OPTIONS = {
   venmo: [
     { value: "in", label: "Money in" },
     { value: "out", label: "Money out" },
+    { value: "outFromBank", label: "Paid from bank" },
     { value: "transferFromBank", label: "Transfer from bank" },
     { value: "transferToBank", label: "Transfer to bank" },
   ],
@@ -1315,10 +1335,17 @@ function typeOptionsFor(account) {
   return IMPORT_TYPE_OPTIONS[account] || [];
 }
 
-function defaultTypeFor(account, direction) {
-  if (account === "bank") return direction === "credit" ? "income" : "expense";
-  if (account.startsWith("card:")) return direction === "credit" ? "payment" : "purchase";
-  if (account === "venmo") return direction === "credit" ? "in" : "out";
+// Card statements list payments, returns, and reward credits all as credits,
+// but only a payment is money leaving the bank — anything else defaults to a
+// refund. A Venmo payment funded from the bank (not the Venmo balance) left
+// the bank directly, so it defaults to "Paid from bank".
+const looksLikeCardPayment = (desc) => /payment|thank you|autopay|epay/i.test(desc || "");
+
+function defaultTypeFor(account, row) {
+  const credit = row.direction === "credit";
+  if (account === "bank") return credit ? "income" : "expense";
+  if (account.startsWith("card:")) return credit ? (looksLikeCardPayment(row.description) ? "payment" : "refund") : "purchase";
+  if (account === "venmo") return credit ? "in" : (row.fundedFromBank ? "outFromBank" : "out");
   return null;
 }
 
@@ -1346,12 +1373,26 @@ function guessDefaultAccount(stmt, data) {
 // day, same amount) another row earlier in this same upload batch, or an
 // entry already saved under its default target account — this is how the
 // app avoids double-counting a payment that shows up on two statements.
+// A Venmo payment funded from the bank also appears on the bank statement as
+// "VENMO PAYMENT", sometimes several days later, so those pairs get a wider
+// matching window.
+const isVenmoBankPayment = (r) => r.direction === "debit" && (r.fundedFromBank || (r.account === "bank" && /venmo/i.test(r.description)));
+
 function findDuplicateNote(row, allRows, data) {
-  const closeDate = (dateStr) => Math.abs(fromKey(dateStr) - fromKey(row.date)) <= 86400000;
+  const pair = isVenmoBankPayment(row);
+  const closeDate = (dateStr, days = 1) => Math.abs(fromKey(dateStr) - fromKey(row.date)) <= days * 86400000;
   const closeAmt = (amt) => Math.abs(amt - row.amount) < 0.01;
 
-  const earlier = allRows.find((o) => o !== row && o.batchIndex < row.batchIndex && closeDate(o.date) && closeAmt(o.amount));
+  const earlier = allRows.find((o) => o !== row && o.batchIndex < row.batchIndex && closeAmt(o.amount)
+    && closeDate(o.date, pair && isVenmoBankPayment(o) ? 5 : 1));
   if (earlier) return `matches "${earlier.description || earlier.fileName}" (${niceDate(earlier.date)}) elsewhere in this upload`;
+
+  if (pair) {
+    const exp = data.expenses.find((e) => closeDate(e.date, 5) && closeAmt(e.amount) && /venmo/i.test(e.description || ""));
+    if (exp) return `matches a Venmo payment from the bank you already logged: "${exp.description}" (${niceDate(exp.date)})`;
+    const tr = (data.venmoTransfers || []).find((t) => t.direction === "toVenmo" && closeDate(t.date, 5) && closeAmt(t.amount));
+    if (tr) return `matches a transfer to Venmo you already logged (${niceDate(tr.date)})`;
+  }
 
   if (row.account === "bank") {
     const exp = data.expenses.find((e) => closeDate(e.date) && closeAmt(e.amount));
@@ -1379,20 +1420,21 @@ function buildImportRows(parsed, data) {
   for (const stmt of parsed.statements || []) {
     const account = guessDefaultAccount(stmt, data);
     for (const t of stmt.transactions || []) {
-      const direction = t.direction === "credit" ? "credit" : "debit";
-      rows.push({
+      const row = {
         id: uid(),
         batchIndex: batchIndex++,
         fileName: stmt.fileName,
         date: normalizeDateStr(t.date),
         description: t.description || "",
         amount: Math.abs(Number(t.amount) || 0),
-        direction,
+        direction: t.direction === "credit" ? "credit" : "debit",
+        fundedFromBank: !!t.fundedFromBank,
         account,
-        type: defaultTypeFor(account, direction),
         include: account !== "skip",
         duplicateOf: null,
-      });
+      };
+      row.type = defaultTypeFor(account, row);
+      rows.push(row);
     }
   }
   for (const row of rows) {
@@ -1467,6 +1509,7 @@ function StatementImportPanel({ data, update }) {
           else if (r.type === "refund") next.cardTransactions.push({ id: uid(), cardId, description: r.description, amount: -r.amount, category: "Imported", date: r.date, note: "" });
         } else if (r.account === "venmo") {
           if (r.type === "in" || r.type === "out") next.venmoTransactions.push({ id: uid(), description: r.description, amount: r.amount, direction: r.type, date: r.date, note: "" });
+          else if (r.type === "outFromBank") next.expenses.push({ id: uid(), description: `Venmo: ${r.description}`, amount: r.amount, category: "Imported", date: r.date, note: "Paid via Venmo from the bank account" });
           else if (r.type === "transferFromBank") next.venmoTransfers.push({ id: uid(), amount: r.amount, date: r.date, direction: "toVenmo", note: r.description });
           else if (r.type === "transferToBank") next.venmoTransfers.push({ id: uid(), amount: r.amount, date: r.date, direction: "toBank", note: r.description });
         }
@@ -1505,7 +1548,7 @@ function ImportReviewQueue({ rows, setRows, data, onCommit, onCancel }) {
     setRows((prev) => prev.map((r) => {
       if (r.id !== id) return r;
       const next = { ...r, ...patch };
-      if (patch.account && patch.account !== r.account) next.type = defaultTypeFor(patch.account, r.direction);
+      if (patch.account && patch.account !== r.account) next.type = defaultTypeFor(patch.account, r);
       return next;
     }));
   };
@@ -1559,6 +1602,20 @@ function recurringScheduleLabel(r) {
   return `${repeat === "weekly" ? "every week" : "every 2 weeks"} from ${niceDate(r.date)}`;
 }
 
+function PaidFromField({ cards, value, onChange }) {
+  if (cards.length === 0) return null;
+  return (
+    <div className="max-w-xs">
+      <Field label="Paid from">
+        <select className={inputCls} value={value} onChange={(e) => onChange(e.target.value)}>
+          <option value="bank">Bank account</option>
+          {cards.map((c) => <option key={c.id} value={`card:${c.id}`}>{c.name}</option>)}
+        </select>
+      </Field>
+    </div>
+  );
+}
+
 function RecurringSection({ data, update, categories, viewMonth }) {
   const [name, setName] = useState("");
   const [amount, setAmount] = useState("");
@@ -1568,6 +1625,8 @@ function RecurringSection({ data, update, categories, viewMonth }) {
   const [startDate, setStartDate] = useState("");
   const [category, setCategory] = useState("");
   const [note, setNote] = useState("");
+  const [paidFrom, setPaidFrom] = useState("bank");
+  const [editPaidFrom, setEditPaidFrom] = useState("bank");
   const valid = name.trim() && parseFloat(amount) > 0 && (repeat === "monthly" ? (+day >= 1 && +day <= 31) : !!date);
 
   const [editingId, setEditingId] = useState(null);
@@ -1594,16 +1653,17 @@ function RecurringSection({ data, update, categories, viewMonth }) {
         date: repeat === "monthly" ? null : date,
         startDate: repeat === "monthly" ? (startDate || null) : null,
         category: category.trim(), note: note.trim(),
+        paidFrom: paidFrom === "bank" ? null : paidFrom,
       }],
     }));
-    setName(""); setAmount(""); setStartDate(""); setCategory(""); setNote("");
+    setName(""); setAmount(""); setStartDate(""); setCategory(""); setNote(""); setPaidFrom("bank");
   };
 
   const startEdit = (r) => {
     const rep = r.repeat || "monthly";
     setEditingId(r.id); setEditName(r.name); setEditAmount(String(r.amount)); setEditRepeat(rep);
     setEditDay(String(r.day || 1)); setEditDate(r.date || todayKey()); setEditStartDate(r.startDate || "");
-    setEditCategory(r.category || ""); setEditNote(r.note || "");
+    setEditCategory(r.category || ""); setEditNote(r.note || ""); setEditPaidFrom(r.paidFrom || "bank");
   };
   const cancelEdit = () => setEditingId(null);
   const saveEdit = (id) => {
@@ -1616,6 +1676,7 @@ function RecurringSection({ data, update, categories, viewMonth }) {
         date: editRepeat === "monthly" ? null : editDate,
         startDate: editRepeat === "monthly" ? (editStartDate || null) : null,
         category: editCategory.trim(), note: editNote.trim(),
+        paidFrom: editPaidFrom === "bank" ? null : editPaidFrom,
       };
 
       // Changing the amount only affects payments from today onward — past
@@ -1692,6 +1753,7 @@ function RecurringSection({ data, update, categories, viewMonth }) {
             </div>
           )}
         </div>
+        <PaidFromField cards={data.creditCards} value={paidFrom} onChange={setPaidFrom} />
         <NoteField value={note} onChange={(e) => setNote(e.target.value)} />
       </div>
       {activeRecurring.length === 0 ? (
@@ -1734,6 +1796,7 @@ function RecurringSection({ data, update, categories, viewMonth }) {
                       </div>
                     )}
                   </div>
+                  <PaidFromField cards={data.creditCards} value={editPaidFrom} onChange={setEditPaidFrom} />
                   <NoteField value={editNote} onChange={(e) => setEditNote(e.target.value)} />
                 </div>
               ) : (
@@ -1743,6 +1806,7 @@ function RecurringSection({ data, update, categories, viewMonth }) {
                     <div className="text-xs text-stone-400">
                       {r.category && <span className="mr-1 inline-block rounded bg-emerald-900/40 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">{r.category}</span>}
                       {recurringScheduleLabel(r)}
+                      {billCard(data, r) && <span className="ml-1">· on {billCard(data, r).name}</span>}
                       {(r.repeat || "monthly") === "monthly"
                         ? (r.startDate && r.startDate > todayKey() && <span className="ml-1 text-amber-400">· starts {niceDate(r.startDate)}</span>)
                         : (r.date > todayKey() && <span className="ml-1 text-amber-400">· starts {niceDate(r.date)}</span>)}
@@ -2220,7 +2284,12 @@ function CreditCardPanel({ card, data, update, categories, viewMonth, onRemoveCa
     ? Math.ceil((fromKey(todayKey()) - fromKey(card.balanceAsOf)) / 86400000)
     : 0;
   const horizonDays = Math.max(210, daysSinceAnchor + 30);
-  const projection = useMemo(() => buildCardProjection(card, transactions, payments, horizonDays), [card, transactions, payments, horizonDays]);
+  const projection = useMemo(() => {
+    const billCharges = card.balanceAsOf
+      ? cardBillCharges(data, card.id, fromKey(card.balanceAsOf), addDays(fromKey(card.balanceAsOf), horizonDays))
+      : [];
+    return buildCardProjection(card, [...transactions, ...billCharges], payments, horizonDays);
+  }, [card, data, horizonDays]);
   const currentBalance = projection.byDay[todayKey()] ?? card.balance;
 
   const [editingBalance, setEditingBalance] = useState(false);
@@ -2907,7 +2976,8 @@ function buildFinancialContext(data, projection) {
   const creditCards = data.creditCards.map((c) => {
     const cardTx = data.cardTransactions.filter((t) => t.cardId === c.id);
     const cardPay = data.cardPayments.filter((p) => p.cardId === c.id);
-    const proj = buildCardProjection(c, cardTx, cardPay);
+    const billCharges = c.balanceAsOf ? cardBillCharges(data, c.id, fromKey(c.balanceAsOf), addDays(fromKey(c.balanceAsOf), 210)) : [];
+    const proj = buildCardProjection(c, [...cardTx, ...billCharges], cardPay);
     const currentBalance = proj.byDay[todayKey()] ?? c.balance;
     return { name: c.name, balanceOwed: +currentBalance.toFixed(2) };
   });
@@ -2928,6 +2998,7 @@ function buildFinancialContext(data, projection) {
       .map((r) => ({
         name: r.name, amount: r.amount, repeats: r.repeat || "monthly",
         ...(((r.repeat || "monthly") === "monthly") ? { dayOfMonth: r.day, startsOn: r.startDate || "immediately" } : { anchorDate: r.date }),
+        paidFrom: billCard(data, r)?.name || "bank account",
         note: r.note || undefined,
       })),
     incomeEntries: data.paychecks
