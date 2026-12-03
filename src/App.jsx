@@ -2691,7 +2691,7 @@ function OccurrenceRow({ it, dateKey, update }) {
 
   const saveOverride = () => {
     const amount = parseFloat(val);
-    if (!(amount > 0)) return;
+    if (!(amount >= 0)) return;
     update((d) => ({
       ...d,
       [overridesKey]: [
@@ -2727,7 +2727,7 @@ function OccurrenceRow({ it, dateKey, update }) {
         {it.overridden && <span className="shrink-0 rounded bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">edited</span>}
       </span>
       <span className="flex shrink-0 items-center gap-2">
-        <Mono className={it.informational ? "text-stone-400" : it.amt < 0 ? "text-red-400" : "text-emerald-400"}>{fmtMoney(it.amt, true)}</Mono>
+        <Mono className={it.informational || it.amt === 0 ? "text-stone-400" : it.amt < 0 ? "text-red-400" : "text-emerald-400"}>{fmtMoney(it.amt, it.amt !== 0)}</Mono>
         {overridesKey && (
           <>
             <button className={btnGhost} onClick={() => { setVal(String(Math.abs(it.amt))); setEditing(true); }}>{it.overridden ? "Edit" : "Actual…"}</button>
