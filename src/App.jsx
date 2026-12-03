@@ -1278,7 +1278,7 @@ function MoneyTab({ data, update }) {
       <MoneyMonthNav viewMonth={viewMonth} setViewMonth={setViewMonth} />
       <div className="grid gap-5 lg:grid-cols-[3fr_2fr]">
         <div className="space-y-5">
-          <RecurringSection data={data} update={update} categories={categories} />
+          <RecurringSection data={data} update={update} categories={categories} viewMonth={viewMonth} />
           <PaycheckSection data={data} update={update} viewMonth={viewMonth} />
         </div>
         <ExpenseSection data={data} update={update} categories={categories} viewMonth={viewMonth} />
@@ -1559,7 +1559,7 @@ function recurringScheduleLabel(r) {
   return `${repeat === "weekly" ? "every week" : "every 2 weeks"} from ${niceDate(r.date)}`;
 }
 
-function RecurringSection({ data, update, categories }) {
+function RecurringSection({ data, update, categories, viewMonth }) {
   const [name, setName] = useState("");
   const [amount, setAmount] = useState("");
   const [repeat, setRepeat] = useState("monthly");
@@ -1767,7 +1767,13 @@ function RecurringSection({ data, update, categories }) {
                   </div>
                 </div>
               )}
-              {editingId !== r.id && <ReimbursementManager targetKind="recurring" targetId={r.id} amount={r.amount} data={data} update={update} />}
+              {editingId !== r.id && (() => {
+                const monthDates = viewMonth
+                  ? recurringOccurrencesBetween([r], new Date(viewMonth.y, viewMonth.m, 1), new Date(viewMonth.y, viewMonth.m, daysInMonth(viewMonth.y, viewMonth.m))).map((o) => o.date)
+                  : undefined;
+                if (monthDates && monthDates.length === 0) return null;
+                return <ReimbursementManager targetKind="recurring" targetId={r.id} occurrenceDates={monthDates} amount={r.amount} data={data} update={update} />;
+              })()}
             </li>
           ))}
           <li className="flex items-center justify-between pt-3 text-sm font-semibold">
@@ -1931,28 +1937,34 @@ function reimbursementSources(data) {
 // Lets an expense or card purchase be linked to one or more reimbursement
 // sources (a friend's Venmo, a Zelle payback) — the entries themselves never
 // change, this only feeds the dashboard's net-of-reimbursement views.
-// For a recurring bill, each link pays back one occurrence: pass targetDate
-// to manage a single occurrence, or omit it (the bills list) to pick which
-// payment each new link is for.
-function ReimbursementManager({ targetKind, targetId, targetDate, amount, data, update }) {
+// For a recurring bill, each link pays back one occurrence. Scope it with
+// targetDate (one occurrence) or occurrenceDates (e.g. a month's payments);
+// with neither, it covers every payment in the past year and shows all links.
+function ReimbursementManager({ targetKind, targetId, targetDate, occurrenceDates, amount, data, update }) {
   const [expanded, setExpanded] = useState(false);
   const [sourceKey, setSourceKey] = useState("");
   const [linkAmount, setLinkAmount] = useState("");
   const [occDate, setOccDate] = useState("");
 
   const isRecurring = targetKind === "recurring";
-  const pickOccurrence = isRecurring && !targetDate;
+  const scoped = !!(targetDate || occurrenceDates);
   const bill = isRecurring ? data.recurring.find((b) => b.id === targetId) : null;
+  const occurrenceKey = occurrenceDates?.join(",");
   const occurrences = useMemo(() => {
-    if (!pickOccurrence || !bill) return [];
+    if (!isRecurring) return [];
+    if (targetDate) return [targetDate];
+    if (occurrenceDates) return [...occurrenceDates].sort().reverse();
+    if (!bill) return [];
     const t = fromKey(todayKey());
     return recurringOccurrencesBetween([bill], addDays(t, -365), addDays(t, 31)).map((o) => o.date).reverse();
-  }, [pickOccurrence, bill]);
+  }, [isRecurring, targetDate, occurrenceKey, bill]);
+  const pickOccurrence = occurrences.length > 1;
+  const singlePayment = !isRecurring || (scoped && !pickOccurrence);
   const defaultOcc = occurrences.find((d) => d <= todayKey()) || occurrences[0] || "";
-  const chosenDate = isRecurring ? (targetDate || occDate || defaultOcc) : undefined;
+  const chosenDate = isRecurring ? (occurrences.includes(occDate) ? occDate : defaultOcc) : undefined;
 
   const allLinks = (data.reimbursements || []).filter((r) => r.targetKind === targetKind && r.targetId === targetId);
-  const links = (pickOccurrence ? allLinks : allLinks.filter((r) => !isRecurring || r.targetDate === targetDate))
+  const links = (isRecurring && scoped ? allLinks.filter((r) => occurrences.includes(r.targetDate)) : allLinks)
     .slice().sort((a, b) => (b.targetDate || "").localeCompare(a.targetDate || ""));
   const netFor = (date) => Math.max(0, amount - reimbursedAmount(data.reimbursements, targetKind, targetId, date));
   const net = netFor(chosenDate);
@@ -1965,7 +1977,7 @@ function ReimbursementManager({ targetKind, targetId, targetDate, amount, data, 
     const src = sources.find((s) => `${s.sourceKind}:${s.sourceId}` === key);
     if (!src) return;
     let date = chosenDate;
-    if (pickOccurrence && !occDate) {
+    if (pickOccurrence && !occurrences.includes(occDate)) {
       date = occurrences.find((d) => d <= src.date) || occurrences[occurrences.length - 1] || "";
       setOccDate(date);
     }
@@ -2001,12 +2013,12 @@ function ReimbursementManager({ targetKind, targetId, targetDate, amount, data, 
             return (
               <span key={r.id} className="flex items-center gap-1 rounded bg-emerald-900/40 px-1.5 py-0.5 text-emerald-300">
                 {fmtMoney(r.amount)} via {src?.label || "linked entry"}
-                {pickOccurrence && <span className="text-emerald-500">· {r.targetDate ? `${niceDate(r.targetDate)} payment` : "no date"}</span>}
+                {!singlePayment && <span className="text-emerald-500">· {r.targetDate ? `${niceDate(r.targetDate)} payment` : "no date"}</span>}
                 <button className="text-emerald-400 hover:text-emerald-200" onClick={() => removeLink(r.id)} title="Remove this link">×</button>
               </span>
             );
           })}
-          {!pickOccurrence && <span className="text-stone-400">→ net <Mono className="text-stone-200">{fmtMoney(net)}</Mono></span>}
+          {singlePayment && <span className="text-stone-400">→ net <Mono className="text-stone-200">{fmtMoney(net)}</Mono></span>}
         </div>
       )}
       {expanded ? (
