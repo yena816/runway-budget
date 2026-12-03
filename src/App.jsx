@@ -179,7 +179,7 @@ function periodTransactionRows(data, period, todayStr, { capToday = false } = {}
     const billTo = capNow ? fromKey(todayStr) : (period.end ? addDays(fromKey(period.end), -1) : fromKey(todayStr));
     for (const { bill, date } of recurringOccurrencesBetween(data.recurring, billFrom, billTo)) {
       const cat = bill.category || "Uncategorized";
-      rows.push({ kind: "recurring", id: bill.id, date, category: cat, label: bill.name, amount: bill.amount, net: netAmount(bill, "recurring", data.reimbursements) });
+      rows.push({ kind: "recurring", id: bill.id, date, category: cat, label: bill.name, amount: bill.amount, net: netAmount(bill, "recurring", data.reimbursements, date) });
     }
   }
   return rows;
@@ -454,19 +454,49 @@ const BUDGET_GROUP_META = {
 // "money in") to an expense/card purchase it's paying back — e.g. a friend's
 // Venmo covering part of a shared Airbnb. The underlying entries never
 // change; this only lets dashboard analytics show the *net* cost.
-function reimbursedAmount(reimbursements, targetKind, targetId) {
+// Recurring-bill links carry a targetDate: they pay back one occurrence of
+// the bill, not every month it repeats.
+function reimbursedAmount(reimbursements, targetKind, targetId, targetDate) {
   return (reimbursements || [])
-    .filter((r) => r.targetKind === targetKind && r.targetId === targetId)
+    .filter((r) => r.targetKind === targetKind && r.targetId === targetId && (targetKind !== "recurring" || r.targetDate === targetDate))
     .reduce((s, r) => s + r.amount, 0);
 }
-function netAmount(item, targetKind, reimbursements) {
-  return Math.max(0, item.amount - reimbursedAmount(reimbursements, targetKind, item.id));
+function netAmount(item, targetKind, reimbursements, targetDate) {
+  return Math.max(0, item.amount - reimbursedAmount(reimbursements, targetKind, item.id, targetDate));
+}
+
+// The occurrence of a bill on or just before a date (or the first one after,
+// if the bill hadn't started yet).
+function nearestOccurrence(bill, dateKey) {
+  const d = fromKey(dateKey);
+  const before = recurringOccurrencesBetween([bill], addDays(d, -400), d);
+  if (before.length) return before[before.length - 1].date;
+  return recurringOccurrencesBetween([bill], d, addDays(d, 400))[0]?.date || null;
+}
+
+// Older recurring-bill links had no targetDate and applied to every
+// occurrence; pin each to the occurrence nearest before its payback.
+function pinRecurringReimbursements(data) {
+  const sourceDate = (r) => r.sourceKind === "paycheck"
+    ? data.paychecks.find((p) => p.id === r.sourceId)?.date
+    : (data.venmoTransactions || []).find((t) => t.id === r.sourceId)?.date;
+  let changed = false;
+  const reimbursements = (data.reimbursements || []).map((r) => {
+    if (r.targetKind !== "recurring" || r.targetDate) return r;
+    const bill = data.recurring.find((b) => b.id === r.targetId);
+    const src = sourceDate(r);
+    const targetDate = bill && src ? nearestOccurrence(bill, src) : null;
+    if (!targetDate) return r;
+    changed = true;
+    return { ...r, targetDate };
+  });
+  return changed ? { ...data, reimbursements } : data;
 }
 
 async function loadData() {
   try {
     const res = await window.storage.get(STORE_KEY);
-    if (res?.value) return { ...EMPTY, ...JSON.parse(res.value) };
+    if (res?.value) return pinRecurringReimbursements({ ...EMPTY, ...JSON.parse(res.value) });
   } catch (e) { /* first run — nothing saved yet */ }
   return { ...EMPTY };
 }
@@ -1022,7 +1052,7 @@ function Dashboard({ data, update, projection, goTo }) {
                   ) : (
                     <ul className="max-h-96 divide-y divide-stone-800 overflow-y-auto pr-1">
                       {categoryRows.map((row) => (
-                        <li key={`${row.kind}-${row.id}`} className="py-2">
+                        <li key={`${row.kind}-${row.id}-${row.date}`} className="py-2">
                           <div className="flex items-center justify-between gap-3 text-sm">
                             <div className="min-w-0">
                               <div className="truncate font-medium">{row.label}</div>
@@ -1033,7 +1063,7 @@ function Dashboard({ data, update, projection, goTo }) {
                             </div>
                             <Mono className="shrink-0 text-sm font-semibold text-red-400">{fmtMoney(-row.amount, true)}</Mono>
                           </div>
-                          <ReimbursementManager targetKind={row.kind} targetId={row.id} amount={row.amount} data={data} update={update} />
+                          <ReimbursementManager targetKind={row.kind} targetId={row.id} targetDate={row.kind === "recurring" ? row.date : undefined} amount={row.amount} data={data} update={update} />
                         </li>
                       ))}
                     </ul>
@@ -1901,14 +1931,31 @@ function reimbursementSources(data) {
 // Lets an expense or card purchase be linked to one or more reimbursement
 // sources (a friend's Venmo, a Zelle payback) — the entries themselves never
 // change, this only feeds the dashboard's net-of-reimbursement views.
-function ReimbursementManager({ targetKind, targetId, amount, data, update }) {
+// For a recurring bill, each link pays back one occurrence: pass targetDate
+// to manage a single occurrence, or omit it (the bills list) to pick which
+// payment each new link is for.
+function ReimbursementManager({ targetKind, targetId, targetDate, amount, data, update }) {
   const [expanded, setExpanded] = useState(false);
   const [sourceKey, setSourceKey] = useState("");
   const [linkAmount, setLinkAmount] = useState("");
+  const [occDate, setOccDate] = useState("");
 
-  const links = (data.reimbursements || []).filter((r) => r.targetKind === targetKind && r.targetId === targetId);
-  const linkedTotal = links.reduce((s, r) => s + r.amount, 0);
-  const net = Math.max(0, amount - linkedTotal);
+  const isRecurring = targetKind === "recurring";
+  const pickOccurrence = isRecurring && !targetDate;
+  const bill = isRecurring ? data.recurring.find((b) => b.id === targetId) : null;
+  const occurrences = useMemo(() => {
+    if (!pickOccurrence || !bill) return [];
+    const t = fromKey(todayKey());
+    return recurringOccurrencesBetween([bill], addDays(t, -365), addDays(t, 31)).map((o) => o.date).reverse();
+  }, [pickOccurrence, bill]);
+  const defaultOcc = occurrences.find((d) => d <= todayKey()) || occurrences[0] || "";
+  const chosenDate = isRecurring ? (targetDate || occDate || defaultOcc) : undefined;
+
+  const allLinks = (data.reimbursements || []).filter((r) => r.targetKind === targetKind && r.targetId === targetId);
+  const links = (pickOccurrence ? allLinks : allLinks.filter((r) => !isRecurring || r.targetDate === targetDate))
+    .slice().sort((a, b) => (b.targetDate || "").localeCompare(a.targetDate || ""));
+  const netFor = (date) => Math.max(0, amount - reimbursedAmount(data.reimbursements, targetKind, targetId, date));
+  const net = netFor(chosenDate);
   const sources = useMemo(() => reimbursementSources(data), [data]);
 
   const removeLink = (id) => update((d) => ({ ...d, reimbursements: (d.reimbursements || []).filter((r) => r.id !== id) }));
@@ -1916,24 +1963,30 @@ function ReimbursementManager({ targetKind, targetId, amount, data, update }) {
   const onSourcePick = (key) => {
     setSourceKey(key);
     const src = sources.find((s) => `${s.sourceKind}:${s.sourceId}` === key);
-    if (src) setLinkAmount(String(Math.min(src.amount, net > 0 ? net : amount)));
+    if (!src) return;
+    let date = chosenDate;
+    if (pickOccurrence && !occDate) {
+      date = occurrences.find((d) => d <= src.date) || occurrences[occurrences.length - 1] || "";
+      setOccDate(date);
+    }
+    const remaining = netFor(date);
+    setLinkAmount(String(Math.min(src.amount, remaining > 0 ? remaining : amount)));
   };
 
   const addLink = () => {
     const [sourceKind, sourceId] = sourceKey.split(":");
     const amt = parseFloat(linkAmount);
-    if (!sourceKind || !sourceId || !(amt > 0)) return;
-    update((d) => ({
-      ...d,
-      reimbursements: [...(d.reimbursements || []), { id: uid(), targetKind, targetId, sourceKind, sourceId, amount: amt }],
-    }));
-    setSourceKey(""); setLinkAmount("");
+    if (!sourceKind || !sourceId || !(amt > 0) || (isRecurring && !chosenDate)) return;
+    const link = { id: uid(), targetKind, targetId, sourceKind, sourceId, amount: amt };
+    if (isRecurring) link.targetDate = chosenDate;
+    update((d) => ({ ...d, reimbursements: [...(d.reimbursements || []), link] }));
+    setSourceKey(""); setLinkAmount(""); setOccDate("");
   };
 
   if (!expanded && links.length === 0) {
     return (
       <button className="mt-1 text-xs text-stone-500 underline decoration-dotted hover:text-emerald-400" onClick={() => setExpanded(true)}>
-        + mark as reimbursed
+        {pickOccurrence ? "+ mark a payment as reimbursed" : "+ mark as reimbursed"}
       </button>
     );
   }
@@ -1948,15 +2001,24 @@ function ReimbursementManager({ targetKind, targetId, amount, data, update }) {
             return (
               <span key={r.id} className="flex items-center gap-1 rounded bg-emerald-900/40 px-1.5 py-0.5 text-emerald-300">
                 {fmtMoney(r.amount)} via {src?.label || "linked entry"}
+                {pickOccurrence && <span className="text-emerald-500">· {r.targetDate ? `${niceDate(r.targetDate)} payment` : "no date"}</span>}
                 <button className="text-emerald-400 hover:text-emerald-200" onClick={() => removeLink(r.id)} title="Remove this link">×</button>
               </span>
             );
           })}
-          <span className="text-stone-400">→ net <Mono className="text-stone-200">{fmtMoney(net)}</Mono></span>
+          {!pickOccurrence && <span className="text-stone-400">→ net <Mono className="text-stone-200">{fmtMoney(net)}</Mono></span>}
         </div>
       )}
       {expanded ? (
         <div className="flex flex-wrap items-end gap-2">
+          {pickOccurrence && (
+            <Field label="For the payment on">
+              <select className={inputCls + " w-40"} value={chosenDate} onChange={(e) => setOccDate(e.target.value)}>
+                {occurrences.length === 0 && <option value="">No payments yet</option>}
+                {occurrences.map((d) => <option key={d} value={d}>{niceDate(d)}</option>)}
+              </select>
+            </Field>
+          )}
           <Field label="Reimbursed by">
             <select className={inputCls + " w-56"} value={sourceKey} onChange={(e) => onSourcePick(e.target.value)}>
               <option value="">Choose a Venmo or income entry…</option>
@@ -1968,7 +2030,7 @@ function ReimbursementManager({ targetKind, targetId, amount, data, update }) {
             </select>
           </Field>
           <Field label="Amount"><input className={inputCls + " w-24"} type="number" min="0" step="0.01" value={linkAmount} onChange={(e) => setLinkAmount(e.target.value)} /></Field>
-          <button className={btnGhost} disabled={!sourceKey || !(parseFloat(linkAmount) > 0)} onClick={addLink}>Link</button>
+          <button className={btnGhost} disabled={!sourceKey || !(parseFloat(linkAmount) > 0) || (isRecurring && !chosenDate)} onClick={addLink}>Link</button>
           <button className={btnGhost} onClick={() => setExpanded(false)}>Done</button>
         </div>
       ) : (
